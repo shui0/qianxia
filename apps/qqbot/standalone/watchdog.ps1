@@ -76,7 +76,7 @@ try {
     if ($napMode -eq 'framework') {
         $frameworkScript = Join-Path $root 'Start-NapCatFramework.ps1'
         $frameworkQQ = Join-Path $root 'napcat\headful-qq-official-49738\QQ.exe'
-        $frameworkRunning = [bool]($processes | Where-Object ExecutablePath -eq $frameworkQQ)
+        $frameworkRunning = [bool]($processes | Where-Object ExecutablePath -eq $frameworkQQ) -and (6099 -in $listeningPorts)
         Start-MissingService 'watchdog-framework' 6099 $windowsShell `
             @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', "`"$frameworkScript`"") $root $frameworkRunning
     } elseif ($napMode -eq 'node') {
