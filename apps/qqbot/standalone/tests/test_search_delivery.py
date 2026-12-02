@@ -1,4 +1,5 @@
 import json
+from bot_fixture import next_outbound
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -13,7 +14,7 @@ from test_chat import message
 
 
 class SearchDeliveryTests(unittest.TestCase):
-    def test_original_qq_question_delivers_sourced_answer(self):
+    def test_original_qq_question_delivers_answer_without_source_link(self):
         draft = '是 maimai 日服收录曲，作者是お月さま交響曲，难度大概是 MASTER 14+ [1]。'
         url = 'https://music-am.sega.jp/songs/song-02507/'
         client = httpx.AsyncClient
@@ -32,11 +33,11 @@ class SearchDeliveryTests(unittest.TestCase):
                     {'type': 'text', 'data': {'text': 'aegisfortia这个是什么'}},
                 ])
                 socket.send_json(event.model_dump(mode='json'))
-                response = socket.receive_json()
+                response = next_outbound(socket)
                 socket.send_json({'status': 'ok', 'retcode': 0, 'data': {'message_id': 123},
                                   'echo': response['echo']})
                 self.assertEqual(response['action'], 'send_msg')
                 body = json.dumps(response['params']['message'], ensure_ascii=False)
-                self.assertIn(draft, body)
-                self.assertIn(url, body)
+                self.assertIn(draft.replace(' [1]', ''), body)
+                self.assertNotIn(url, body)
                 self.assertNotIn(UNKNOWN, body)

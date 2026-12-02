@@ -1,3 +1,4 @@
+from bot_fixture import next_outbound
 import unittest
 from unittest.mock import patch
 import bot_fixture
@@ -43,6 +44,31 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(proactive_trigger("今天去打舞萌吗", config))
         self.assertFalse(proactive_trigger("今天吃什么", config))
 
+    def test_casual_rhythm_mentions_do_not_trigger_even_when_random_matches(self):
+        config = Config(qianxia_proactive_probability=1)
+        for text in ('唉，舞萌juan', '最近又开始玩中二了', '音击今天人好多'):
+            with self.subTest(text=text):
+                self.assertFalse(proactive_trigger(text, config))
+
+    def test_auto_chat_only_uses_catalog_for_lookup_questions(self):
+        from plugins.qianxia_chat import rhythm_lookup_question
+
+        self.assertTrue(rhythm_lookup_question('舞萌15难度有哪些谱面'))
+        self.assertTrue(rhythm_lookup_question('音击最难难度是什么'))
+        self.assertTrue(rhythm_lookup_question('白香水多少级'))
+        self.assertFalse(rhythm_lookup_question('今天去打舞萌吗'))
+        self.assertFalse(rhythm_lookup_question('聊聊ongeki'))
+        self.assertFalse(rhythm_lookup_question('音击是什么游戏'))
+        self.assertFalse(rhythm_lookup_question('舞萌怎么玩'))
+        self.assertFalse(rhythm_lookup_question('舞萌现在排队的人多吗'))
+        self.assertFalse(rhythm_lookup_question('舞萌难度太高了怎么练？'))
+
+    def test_interest_questions_can_get_regular_chat_replies(self):
+        config = Config(qianxia_proactive_probability=0)
+        for text in ('舞萌怎么玩', '中二怎么玩', '舞萌现在排队的人多吗', '音击是啥游戏', '打舞萌要戴手套吗？'):
+            with self.subTest(text=text):
+                self.assertTrue(proactive_trigger(text, config))
+
     def test_random_and_custom_interests(self):
         config = Config(qianxia_proactive_keywords=["  ONGEKI  ", " "],
                         qianxia_proactive_probability=.05)
@@ -55,6 +81,23 @@ class RoutingTests(unittest.TestCase):
 
 
 class ChatHistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_alias_question_without_mention_bypasses_random_cooldown(self):
+        import time
+        from unittest.mock import AsyncMock
+        from plugins import qianxia_chat
+        from qianxia_web import SearchResult
+
+        row = SearchResult('Maxi', 'https://example.test/song', '舞萌国服。SD 谱面 MASTER（紫） 14。')
+        event = message(group=3, segments=[{'type': 'text', 'data': {'text': '马戏是什么谱'}}])
+        with patch.object(qianxia_chat, 'config', Config()), \
+             patch.object(qianxia_chat, 'last_auto', {(1, 3): time.monotonic()}), \
+             patch.object(qianxia_chat, 'last_question', {}), \
+             patch.object(qianxia_chat, 'chart_results', return_value=[row]), \
+             patch.object(qianxia_chat, 'proactive_reply', new_callable=AsyncMock) as reply:
+            bot = object()
+            await qianxia_chat.handle_message(bot, event)
+            reply.assert_awaited_once_with(bot, (1, 3, 2), '马戏是什么谱', immediate=True, use_catalog=True)
+
     async def test_model_requests_bypass_proxy_only_on_loopback(self):
         import httpx
         from plugins.qianxia_chat import Chat
@@ -117,7 +160,7 @@ class WebSocketTests(unittest.TestCase):
             socket.send_json(message(group, user, segments).model_dump(mode="json"))
 
         def receive_reply(socket):
-            response = socket.receive_json()
+            response = next_outbound(socket)
             self.assertEqual(response["action"], "send_msg")
             socket.send_json({"status": "ok", "retcode": 0, "data": {"message_id": 7},
                               "echo": response["echo"]})
@@ -170,7 +213,7 @@ class WebSocketTests(unittest.TestCase):
                     self.assertEqual(record["data"]["file"], "base64://dGVzdCBhdWRpbw==")
                 from plugins.qianxia_defense import config as defense_config
                 rebuttal = "一次失误不能说明整体水平。"
-                verdict = json.dumps({"severity": 2, "rebuttal": rebuttal})
+                verdict = json.dumps({"severity": 2, "targets_intended": True, "rebuttal": rebuttal})
                 with patch.object(defense_config, "qianxia_defense_owner_qq", 7), patch(
                     "plugins.qianxia_defense.chat.complete", return_value=verdict
                 ):
@@ -183,15 +226,15 @@ class WebSocketTests(unittest.TestCase):
                     self.assertEqual(mention["type"], "at")
                     self.assertEqual(mention["data"]["qq"], "2")
                     self.assertEqual(reply["data"]["text"], " " + rebuttal)
-                implicit_verdict = json.dumps({"severity": 1, "disagrees": True,
-                                               "targets_owner": True, "rebuttal": rebuttal})
+                implicit_verdict = json.dumps({"severity": 3, "targets_intended": True, "rebuttal": rebuttal})
                 with patch.object(defense_config, "qianxia_defense_owner_qq", 7), patch(
                     "plugins.qianxia_defense.chat.complete", return_value=implicit_verdict
                 ):
                     owner_event = message(group=39, user=7).model_copy(update={"message_id": 11})
-                    dissent = message(group=39).model_copy(update={"message_id": 12})
+                    attack = message(group=39, segments=[{"type": "text", "data": {"text": "你就是废物"}}])
+                    attack = attack.model_copy(update={"message_id": 12})
                     socket.send_json(owner_event.model_dump(mode="json"))
-                    socket.send_json(dissent.model_dump(mode="json"))
+                    socket.send_json(attack.model_dump(mode="json"))
                     quoted, mention, reply = receive_reply(socket)
                     self.assertEqual(quoted["data"]["id"], "12")
                     self.assertEqual(mention["data"]["qq"], "2")

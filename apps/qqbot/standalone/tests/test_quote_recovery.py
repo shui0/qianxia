@@ -37,7 +37,7 @@ class QuoteRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 2)
             self.assertIn(expected, answer)
             if expected != UNKNOWN:
-                self.assertIn('https://example.com/a', answer)
+                self.assertNotIn('https://example.com/a', answer)
 
     async def test_empty_recovery_does_not_turn_unrelated_results_into_an_answer(self):
         chat = Chat(Config(qianxia_search_read_enabled=False, qianxia_web_persona_enabled=False))

@@ -1,4 +1,5 @@
 import json
+from bot_fixture import next_outbound
 import unittest
 from unittest.mock import Mock, patch
 
@@ -54,7 +55,7 @@ class WakeupWebSocketTests(unittest.TestCase):
                 segments.append({'type': 'image', 'data': {'file': 'test.image', 'url': 'https://gchat.qpic.cn/test'}})
             socket.send_json(message(group=12345, user=23456, segments=segments).model_dump(mode='json'))
         def reply(socket):
-            body = socket.receive_json()
+            body = next_outbound(socket)
             self.assertEqual(body['action'], 'send_msg')
             socket.send_json({'status': 'ok', 'retcode': 0, 'data': {'message_id': 77}, 'echo': body['echo']})
             return ''.join(p['data']['text'] for p in body['params']['message'] if p['type'] == 'text')

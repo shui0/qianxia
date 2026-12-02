@@ -1,5 +1,7 @@
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -16,27 +18,27 @@ class Config(ChatConfig):
 
 
 class SearchTests(unittest.IsolatedAsyncioTestCase):
-    def test_sourced_reply_deduplicates_model_reference_links_without_deleting_facts(self):
-        from qianxia_web import sourced_reply
-        rows = [SearchResult('页面', 'https://example.com/one', '资料')]
-        answer = sourced_reply('我给你找来啦，这里有结果。[1]\n\n[1] https://example.com/one', rows)
-        self.assertIn('我给你找来啦，这里有结果。[1]', answer)
-        self.assertEqual(answer.count('https://example.com/one'), 1)
-        self.assertIn('来源：', answer)
-        direct = sourced_reply('官网地址是 https://example.com/one ，就在这里。[1]', rows)
-        self.assertIn('官网地址是 https://example.com/one', direct)
+    def test_related_queries_reuse_cited_pages_after_restart(self):
+        with TemporaryDirectory() as folder:
+            config = Config(qianxia_knowledge_path=Path(folder)/'knowledge.sqlite3')
+            first = Search(config)
+            page = SearchResult('Aster Club 使用说明', 'https://example.com/guide', '简介',
+                                content_kind='page_excerpt', body='成员最多 12 人，预约时段为45分钟。')
+            first.note_unanswered('Aster Club 日服')
+            self.assertEqual(first.recall('Aster Club 日服'), [])
+            first.remember('Aster Club 日服', [page], '有预约功能。[1]')
+            restored = Search(config)
+            self.assertEqual(restored.recall('Aster Club 日服 预约时长')[0].body, page.body)
+            self.assertEqual(restored.recall('Aster Club 国服 预约时长'), [])
+            self.assertEqual(restored.recall('Aster Club 最新公告'), [])
 
-    def test_citations_keep_only_used_sources_without_changing_ids(self):
-        from qianxia_web import citations
-        rows = [SearchResult('第一来源', 'https://example.com/one', '一'),
-                SearchResult('第二来源', 'https://example.com/two', '二'),
-                SearchResult('第三来源', 'https://example.com/three', '三')]
-        result = citations(rows, '这个答案来自这里。[2]')
-        self.assertIn('[2] 第二来源', result)
-        self.assertIn('https://example.com/two', result)
-        self.assertNotIn('https://example.com/one', result)
-        self.assertNotIn('https://example.com/three', result)
-        self.assertIn('https://example.com/one', citations(rows, '没有内文编号的简短答案'))
+    def test_search_reply_omits_source_links_and_keeps_requested_urls(self):
+        from qianxia_web import display_search_answer
+
+        answer = display_search_answer('追加了[新曲](https://example.com/one)。[1]\n\n来源：\n[1] https://example.com/one', '追加了什么？')
+        self.assertEqual(answer, '追加了新曲。')
+        direct = display_search_answer('官网地址是 https://example.com/one。[1]', '官网地址是什么？')
+        self.assertEqual(direct, '官网地址是 https://example.com/one。')
 
     async def test_search_filters_unsafe_duplicate_links_and_bounds_content(self):
         rows = [
@@ -176,6 +178,81 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_web_search_retries_with_localized_terms_when_sources_are_off_topic(self):
+        chat = Chat(Config())
+        replies = iter(['[无法查证]', '{"quotes":[],"retry_query":"Aster 日本語 検索"}', 'Aster 能全文搜索。[1]'])
+        client = httpx.AsyncClient
+        question = 'Aster 能检索内容吗'
+        first = SearchResult('无关页面', 'https://example.com/unrelated', '这个页面只介绍价格。')
+        second = SearchResult('官方文档', 'https://example.com/aster', '本文検索に対応。')
+        with patch.object(chat.web, 'search', new_callable=AsyncMock, side_effect=[[first], [second]]) as search, patch(
+            'plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+                    'choices': [{'message': {'content': next(replies)}}],
+                })), **kw)
+        ):
+            answer = await chat.complete([{'role': 'user', 'content': question}],
+                                         use_web=True, forced_query='Aster 检索')
+        self.assertEqual(answer, 'Aster 能全文搜索。')
+        self.assertEqual([call.args[0] for call in search.await_args_list], ['Aster 检索', 'Aster 日本語 検索'])
+
+    async def test_model_calls_catalog_for_contextual_paraphrase(self):
+        chat = Chat(Config())
+        levels = [
+            SearchResult('甲曲', 'https://example.com/cn', '舞萌国服。DX 谱面 Re:MASTER 15。'),
+            SearchResult('乙曲', 'https://example.com/cn', '舞萌国服。DX 谱面 Re:MASTER 15。'),
+        ]
+
+        def endpoint(request):
+            payload = json.loads(request.content)
+            self.assertIn('lookup_rhythm_catalog', {tool['function']['name'] for tool in payload['tools']})
+            self.assertEqual(payload['messages'][-1]['content'], '站在那个天花板上的都谁啊？')
+            return httpx.Response(200, json={'choices': [{'message': {'tool_calls': [{
+                'function': {'name': 'lookup_rhythm_catalog', 'arguments': json.dumps({
+                    'query': '舞萌国服最高难度是什么', 'list_highest': True,
+                })},
+            }]}}]})
+
+        client = httpx.AsyncClient
+        with patch('qianxia_chart_lookup.catalog_indexes', return_value=[
+            ('maimai', '国服', {'甲曲': [levels[0]], '乙曲': [levels[1]]}),
+        ]), patch.object(chat.web, 'search', new_callable=AsyncMock) as search, patch(
+            'plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(endpoint), **kw)
+        ):
+            answer = await chat.complete([
+                {'role': 'user', 'content': '舞萌国服最高难度是什么'},
+                {'role': 'assistant', 'content': '最高是 15 级。'},
+                {'role': 'user', 'content': '站在那个天花板上的都谁啊？'},
+            ], use_catalog=True, use_web=True)
+        self.assertIn('《甲曲》', answer)
+        self.assertIn('《乙曲》', answer)
+        search.assert_not_awaited()
+
+    async def test_web_reader_keeps_character_voice_when_polish_drops_citations(self):
+        chat = Chat(Config(qianxia_web_persona_enabled=True))
+        reader = 'Aster 呀，就是那个能直接读 PDF 的工具，找东西挺方便的。[1]'
+        polish = 'Aster 能直接读 PDF，找东西挺方便的。'
+        replies = iter([reader, polish])
+        payloads = []
+
+        def endpoint(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={'choices': [{'message': {'content': next(replies)}}]})
+
+        client = httpx.AsyncClient
+        with patch.object(chat.web, 'search', new_callable=AsyncMock, return_value=[
+            SearchResult('官方文档', 'https://example.com/aster', 'Aster 能直接读取和检索 PDF。'),
+        ]), patch('plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client(
+            transport=httpx.MockTransport(endpoint), **kw
+        )):
+            answer = await chat.complete([{'role': 'user', 'content': 'Aster 是啥？'}],
+                                         use_web=True, forced_query='Aster')
+
+        self.assertIn('你是日向千夏', payloads[0]['messages'][0]['content'])
+        self.assertIn('[1]', payloads[1]['messages'][0]['content'])
+        self.assertEqual(answer, reader.removesuffix('[1]'))
+
     async def test_public_list_questions_search_before_a_confident_model_guess(self):
         client = httpx.AsyncClient
         for question in ('游戏甲有哪些公开扩展包', '有哪些支持蓝牙的开源键盘'):
@@ -199,7 +276,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
             '是 maimai 日服收录曲，MASTER 14+ [1]。国服什么时候上线我不知道。',
         ]:
             chat = Chat(Config())
-            with patch.object(chat.web, 'search', new_callable=AsyncMock, return_value=[
+            with patch('plugins.qianxia_chat.chart_results', return_value=[]), patch.object(chat.web, 'search', new_callable=AsyncMock, return_value=[
                 SearchResult('官方曲目', 'https://music-am.sega.jp/songs/song-02507/',
                              'Aegisfortia；お月さま交響曲；MASTER 14+'),
             ]), patch('plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client(
@@ -209,8 +286,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
             )):
                 answer = await chat.complete([{'role': 'user', 'content': 'aegisfortia这个是什么'}],
                                              use_web=True, forced_query='aegisfortia')
-            self.assertTrue(answer.startswith(draft))
-            self.assertIn('https://music-am.sega.jp/songs/song-02507/', answer)
+            self.assertEqual(answer, draft.replace(' [1]', ''))
 
     async def test_unsourced_guesses_and_unverified_marker_remain_unknown(self):
         from qianxia_web import UNKNOWN
@@ -240,19 +316,15 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
                 await Catalog(path).refresh(client)
             chat = Chat(Config(qianxia_maimai_jp_cache=path))
             client_type = httpx.AsyncClient
-            def endpoint(request):
-                body = json.loads(request.content)
-                self.assertEqual(json.loads(body['messages'][-1]['content'])['question'], 'aegisfortia')
-                return httpx.Response(200, json={'choices': [{'message': {'content': 'Aegisfortia 是日服舞萌收录曲。[1]'}}]})
-            with patch.object(chat.web, 'search', new_callable=AsyncMock, return_value=[
-                SearchResult('日服官方曲库', SOURCE, 'Aegisfortia，お月さま交響曲，MASTER 14+'),
-            ]) as search, patch('plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client_type(
-                transport=httpx.MockTransport(endpoint), **kw
-            )):
+            transport = httpx.MockTransport(lambda _: httpx.Response(503))
+            with patch.object(chat.web, 'search', new_callable=AsyncMock) as search, patch(
+                'plugins.qianxia_chat.httpx.AsyncClient', side_effect=lambda **kw: client_type(transport=transport, **kw)
+            ):
                 answer = await chat.complete([{'role': 'user', 'content': 'aegisfortia'}], use_web=True)
-            self.assertIn('Aegisfortia', search.call_args.args[0])
+            self.assertIn('Aegisfortia', answer)
             self.assertIn('日服', answer)
-            search.assert_awaited_once()
+            self.assertNotIn(SOURCE, answer)
+            search.assert_not_awaited()
     async def test_recent_factual_question_is_checked_before_model_can_use_old_memory(self):
         chat = Chat(Config())
         client = httpx.AsyncClient
@@ -267,7 +339,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
         )):
             answer = await chat.complete([{'role': 'user', 'content': '最近舞萌日服更新了什么新曲？'}], use_web=True)
         search.assert_awaited_once()
-        self.assertIn('https://example.com/news', answer)
+        self.assertEqual(answer, '根据今天的公告，追加了歌曲。')
     async def test_unknown_draft_is_searched_before_any_reply_is_sent(self):
         chat = Chat(Config())
         requests = []
@@ -294,7 +366,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
             await chat.reply((1, None, 2), '星砂节是什么活动？', send)
         search_call.assert_awaited_once()
         self.assertEqual(len(sent), 1)
-        self.assertIn('https://example.com/event', sent[0])
+        self.assertEqual(sent[0], '公告说是音乐活动。')
         self.assertNotIn('凭印象', str(chat.history))
 
     async def test_unknown_with_empty_search_does_not_invent_an_answer(self):
@@ -351,7 +423,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
                                                       use_web=use_web), draft)
             search.assert_not_awaited()
 
-    async def test_model_tool_search_receives_evidence_and_appends_real_source(self):
+    async def test_model_tool_search_receives_evidence_and_replies_without_source(self):
         chat = Chat(Config())
         calls = []
         def backend(request):
@@ -376,7 +448,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
         )):
             answer = await chat.complete([{'role': 'user', 'content': '帮我联网查 NoneBot2 文档'}], use_web=True)
         search.assert_awaited_once_with('NoneBot2 官方文档')
-        self.assertIn('https://nonebot.dev/docs/', answer)
+        self.assertEqual(answer, '我查到官方文档啦。')
         self.assertEqual(len(calls), 2)
 
     async def test_search_failure_cannot_be_misreported_as_a_verified_answer(self):
@@ -403,7 +475,7 @@ class WebChatTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(backend), **kw
         )):
             await chat.reply((1, None, 2), 'NoneBot2', send, forced_query='NoneBot2')
-        self.assertIn('https://nonebot.dev/', sent[0])
+        self.assertEqual(sent[0], '查到了。')
         self.assertEqual([t['role'] for t in chat.history[(1, None, 2)]], ['user', 'assistant'])
         self.assertNotIn('网页资料', str(chat.history[(1, None, 2)]))
 
