@@ -4,6 +4,14 @@ import re
 import unicodedata
 
 
+PEOPLE_COUNT_QUERY = re.compile(
+    r'多少(?:个)?人|几(?:个)?人|人数|成员(?:数|上限)|何人|人まで|how many (?:people|members|players|participants)|member limit')
+PEOPLE_CAPACITY = re.compile(
+    r'\d+\s*(?:人|名)[」』]?\s*(?:まで|を上限|が上限|为上限|為上限|上限)'
+    r'|(?:上限|最多|最大|不超过|不超過)\D{0,12}\d+\s*(?:人|名)'
+    r'|(?:up to|max(?:imum)?(?: of)?)\s*\d+\s*(?:members|people|players|participants)\b')
+
+
 def normal(text: str) -> str:
     return unicodedata.normalize('NFKC', text).casefold()
 
@@ -18,6 +26,7 @@ def passages(query: str, body: str, limit: int = 800) -> str:
     if not lines or normal(' '.join(lines)).strip('.… !') in {'loading', 'loading...', '加载中'}:
         return ''
     q = normal(query)
+    asks_people_count = bool(PEOPLE_COUNT_QUERY.search(q))
     numbers = {float(value) for value in re.findall(r'\d+(?:\.\d+)?', q)}
     words = set(re.findall(r'[a-z][a-z0-9_-]{1,}', q)) - {'what', 'which', 'the', 'are', 'is', 'of', 'in'}
     han = set()
@@ -29,7 +38,8 @@ def passages(query: str, body: str, limit: int = 800) -> str:
         value = normal(text)
         found = {float(number) for number in re.findall(r'\d+(?:\.\d+)?', value)}
         numeric = len(numbers & found)
-        return numeric * 8 + sum(word in value for word in words) * 2 + sum(word in value for word in han), numeric
+        capacity = 12 if asks_people_count and PEOPLE_CAPACITY.search(value) else 0
+        return numeric * 8 + capacity + sum(word in value for word in words) * 2 + sum(word in value for word in han), numeric
 
     candidates = []
     heading = ''
@@ -62,7 +72,7 @@ def passages(query: str, body: str, limit: int = 800) -> str:
             elif heading and heading != line:
                 context.append(heading)
             context.append(piece)
-            candidates.append((value, numeric, index, '\n'.join(context)))
+            candidates.append((value, numeric, index, '\n'.join(context).strip()))
     if not candidates:
         return ''
     ranked = sorted(candidates, key=lambda row: (-row[0], row[2]))

@@ -4,6 +4,13 @@ from qianxia_passages import passages
 
 
 class PassageTests(unittest.TestCase):
+    def test_membership_question_keeps_capacity_from_japanese_documentation(self):
+        body = ('# Aster メンバーガイド\n'
+                + '\n'.join(f'Aster のイベントとサークルを紹介します。{"お知らせ。" * 36} {i}' for i in range(9))
+                + '\n※参加できる人数は、1サークルあたり「20人」までとなります。\n'
+                + 'Aster のランキングには毎週500PTが反映されます。')
+        self.assertIn('「20人」まで', passages('Aster 社团人数上限最多多少人', body, 350))
+
     def test_short_table_rows_inherit_their_heading_and_header_context(self):
         body = ('# Bluetooth mechanical keyboard products\nUpdated 2026-11-11\n'
                 '| Name | Connection |\n| --- | --- |\n| Aster | Bluetooth |\n| Birch | Bluetooth |')
