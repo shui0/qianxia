@@ -74,7 +74,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 await catalogue.refresh(client)
             cfg = plugin.config.model_copy(update={'qianxia_maimai_jp_cache': path,
                 'qianxia_maimai_jp_refresh_enabled': True, 'qianxia_maimai_jp_refresh_hour': 8})
-            with patch.object(plugin, 'config', cfg), patch.object(plugin, 'catalog', catalogue), patch.object(plugin, 'task', None):
+            with patch.object(plugin, 'config', cfg), patch.object(plugin, 'catalogs', [catalogue]), patch.object(plugin, 'task', None):
                 await plugin.start_refresh()
                 try:
                     status = path.with_suffix('.schedule.json')

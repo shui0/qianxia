@@ -23,7 +23,8 @@ def next_refresh(now: datetime, hour: int) -> datetime:
 
 
 class Catalog:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, source: str = SOURCE):
+        self.source = source
         self.path = path
         self._stamp = None
         self._songs = []
@@ -84,7 +85,7 @@ class Catalog:
                 '这是日服收录信息；目录时间不是歌曲发行日，也不能据此推断国服上线或谱面定数。')
 
     async def refresh(self, client: httpx.AsyncClient) -> int:
-        response = await client.get(SOURCE)
+        response = await client.get(self.source)
         response.raise_for_status()
         if len(response.content) > 5 * 1024 * 1024:
             raise ValueError('Official catalogue exceeds size limit')
@@ -96,7 +97,7 @@ class Catalog:
         if len(songs) < len(data) * .8:
             raise ValueError('Too many invalid official song rows')
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        value = {'source': SOURCE, 'updated_at': datetime.now(SGT).isoformat(), 'songs': songs}
+        value = {'source': self.source, 'updated_at': datetime.now(SGT).isoformat(), 'songs': songs}
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf8', dir=self.path.parent,
